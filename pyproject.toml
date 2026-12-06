@@ -1,21 +1,23 @@
 [project]
 name = "kubechaos-eval"
-version = "0.1.0"
-description = "Kubernetes Chaos-Driven Incident Triage & AI Evaluation Harness"
+version = "0.2.0"
+description = "Chaos-driven Kubernetes incident triage and AI agent evaluation harness (supports Claude, Bedrock, OpenAI, and Ollama)"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "pydantic>=2.7.0",
-    "langgraph>=0.2.0",
-    "langchain-core>=0.3.0",
+    "langgraph>=0.2.50",
+    "langchain-core>=0.3.20",
     "langchain-litellm>=0.2.0",
-    "litellm>=1.50.0",
-    "kubernetes>=30.1.0",
+    "langchain-anthropic>=0.3.0",
+    "litellm>=1.55.0",
+    "anthropic>=0.40.0",
+    "boto3>=1.35.0",
+    "pydantic>=2.9.0",
+    "kubernetes>=31.0.0",
     "requests>=2.32.0",
-    "pyyaml>=6.0.1",
-    "rich>=13.7.0",
+    "pyyaml>=6.0.2",
+    "rich>=13.9.0",
 ]
 
-[build-system]
-requires = ["setuptools>=68.0"]
-build-backend = "setuptools.build_meta"
+[project.scripts]
+kubechaos-eval = "src.runner:main"

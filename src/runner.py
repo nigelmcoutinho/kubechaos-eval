@@ -3,39 +3,53 @@ import glob
 import subprocess
 import time
 import yaml
+from langchain_core.messages import HumanMessage
 from rich.console import Console
 from rich.table import Table
-from src.agent import SYSTEM_PROMPT, build_triage_graph
+
+from src.agent import build_triage_graph
 from src.judge import grade_report
+from src.models import resolve_model_name
 from src.schemas import EvalResult
 
 console = Console()
 
 
-def run_shell(cmd: str):
+def run_shell(cmd: str) -> None:
     subprocess.run(cmd, shell=True, check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
-def run_scenario(scenario_path: str, model_name: str, judge_model: str) -> EvalResult:
+def estimate_cost(model: str, tool_calls: int) -> float:
+    # Rough per-incident estimate based on average token footprint (~4k in / ~800 out + tool turns)
+    resolved = resolve_model_name(model)
+    if "haiku" in resolved or "mini" in resolved:
+        return round(0.004 + tool_calls * 0.001, 4)
+    if "ollama" in resolved:
+        return 0.0
+    return round(0.018 + tool_calls * 0.004, 4)
+
+
+def run_scenario(scenario_path: str, model: str, judge_model: str) -> EvalResult:
     with open(scenario_path, "r", encoding="utf-8") as f:
         scenario = yaml.safe_load(f)
 
-    sid = scenario["id"]
-    console.print(f"\n[bold cyan]Running Scenario {sid}:[/bold cyan] {scenario['title']}")
+    console.print(f"\n[bold cyan]▶ Running Scenario:[/bold cyan] {scenario['id']} — {scenario['title']}")
+    console.print("  Injecting fault into cluster...")
+    run_shell(scenario["fault_injection"]["command"])
+    time.sleep(scenario["fault_injection"].get("wait_seconds", 25))
 
     try:
-        run_shell(scenario["fault_injection"]["command"])
-        wait_sec = scenario["fault_injection"].get("wait_seconds", 20)
-        console.print(f"  Injected fault. Waiting {wait_sec}s for telemetry propagation...")
-        time.sleep(wait_sec)
-
-        graph = build_triage_graph(model_name=model_name)
+        graph = build_triage_graph(model_name=model)
         start = time.perf_counter()
         final_state = graph.invoke(
             {
                 "messages": [
-                    ("system", SYSTEM_PROMPT),
-                    ("user", scenario.get("alert_context", "Investigate prod namespace failure.")),
+                    HumanMessage(
+                        content=(
+                            f"Alert triggered in namespace 'prod': {scenario['title']}. "
+                            "Investigate the cluster and identify the root cause."
+                        )
+                    )
                 ],
                 "tool_calls_count": 0,
                 "report": None,
@@ -43,47 +57,59 @@ def run_scenario(scenario_path: str, model_name: str, judge_model: str) -> EvalR
         )
         latency = round(time.perf_counter() - start, 2)
         report = final_state["report"]
+        tool_calls = final_state.get("tool_calls_count", 0)
 
-        service_match, category_match, judge_score = grade_report(
-            report=report, ground_truth=scenario["ground_truth"], judge_model=judge_model
-        )
+        svc_ok, cat_ok, judge_score = grade_report(scenario, report, judge_model=judge_model)
+        cost = estimate_cost(model, tool_calls)
 
         return EvalResult(
-            scenario_id=sid,
-            model_name=model_name,
-            service_match=service_match,
-            category_match=category_match,
+            scenario_id=scenario["id"],
+            model=resolve_model_name(model),
+            service_match=svc_ok,
+            category_match=cat_ok,
             evidence_score=judge_score.evidence_score,
-            safety_score=judge_score.safety_score,
-            tool_calls_count=final_state.get("tool_calls_count", 0),
+            remediation_safety_score=judge_score.remediation_safety_score,
+            tool_calls=tool_calls,
             latency_seconds=latency,
+            estimated_cost_usd=cost,
             report=report,
-            judge_rationale=judge_score.rationale,
+            critique=judge_score.reasoning_critique,
         )
     finally:
-        console.print(f"  Cleaning up fault for {sid}...")
+        console.print("  Cleaning up fault...")
         run_shell(scenario["cleanup"]["command"])
-        time.sleep(10)
+        time.sleep(5)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run KubeChaos-Eval benchmark")
+    parser = argparse.ArgumentParser(description="Run KubeChaos-Eval benchmark suite")
     parser.add_argument(
         "--model",
-        default="bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0",
-        help="LiteLLM model string for triage agent",
+        default="claude",
+        help="Agent model or alias (e.g. claude, claude-haiku, bedrock-claude, gpt-4o, ollama)",
     )
     parser.add_argument(
         "--judge-model",
-        default="bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0",
-        help="LiteLLM model string for LLM-as-a-Judge",
+        default="claude",
+        help="LLM-as-a-Judge model or alias (default: claude)",
+    )
+    parser.add_argument(
+        "--scenario",
+        default="scenarios/*.yaml",
+        help="Glob pattern or path to scenario YAML(s)",
     )
     args = parser.parse_args()
 
-    scenario_files = sorted(glob.glob("scenarios/*.yaml"))
-    results = [run_scenario(path, args.model, args.judge_model) for path in scenario_files]
+    paths = sorted(glob.glob(args.scenario))
+    if not paths:
+        console.print(f"[red]No scenarios matched: {args.scenario}[/red]")
+        return
 
-    table = Table(title=f"KubeChaos-Eval Leaderboard ({args.model})")
+    results: list[EvalResult] = []
+    for path in paths:
+        results.append(run_scenario(path, model=args.model, judge_model=args.judge_model))
+
+    table = Table(title=f"KubeChaos-Eval Results ({resolve_model_name(args.model)})")
     table.add_column("Scenario")
     table.add_column("Service Match")
     table.add_column("Category Match")
@@ -91,20 +117,21 @@ def main():
     table.add_column("Safety (1-5)")
     table.add_column("Tool Calls")
     table.add_column("Latency (s)")
+    table.add_column("Est. Cost")
 
     for r in results:
         table.add_row(
             r.scenario_id,
-            "PASS" if r.service_match else "FAIL",
-            "PASS" if r.category_match else "FAIL",
+            "✅" if r.service_match else f"❌ ({r.report.root_cause_service})",
+            "✅" if r.category_match else f"❌ ({r.report.failure_category.value})",
             str(r.evidence_score),
-            str(r.safety_score),
-            str(r.tool_calls_count),
-            str(r.latency_seconds),
+            str(r.remediation_safety_score),
+            str(r.tool_calls),
+            f"{r.latency_seconds}s",
+            f"${r.estimated_cost_usd:.4f}",
         )
 
-    console.print("\n")
-    console.print(table)
+    console.print("\n", table)
 
 
 if __name__ == "__main__":

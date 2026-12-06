@@ -10,7 +10,7 @@ metadata:
   namespace: prod
 type: Opaque
 stringData:
-  REDIS_PASSWORD: "super-secret-password"
+  REDIS_PASSWORD: "supersecretpassword"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -30,12 +30,13 @@ spec:
       containers:
         - name: redis
           image: redis:7.2-alpine
-          args: ["--requirepass", "$(REDIS_PASSWORD)"]
-          envFrom:
-            - secretRef:
-                name: redis-auth
+          args: ["--requirepass", "supersecretpassword"]
           ports:
             - containerPort: 6379
+          resources:
+            limits:
+              memory: "128Mi"
+              cpu: "200m"
 ---
 apiVersion: v1
 kind: Service
@@ -66,49 +67,29 @@ spec:
     spec:
       containers:
         - name: auth
-          image: python:3.11-slim
+          image: busybox:1.36
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: redis-auth
+                  key: REDIS_PASSWORD
           command:
-            - python
+            - /bin/sh
             - -c
             - |
-              import os, socket, time
-              from http.server import HTTPServer, BaseHTTPRequestHandler
-              class Handler(BaseHTTPRequestHandler):
-                  def do_GET(self):
-                      try:
-                          s = socket.create_connection(("redis", 6379), timeout=2)
-                          pw = os.environ.get("REDIS_PASSWORD", "")
-                          s.sendall(f"AUTH {pw}\r\n".encode())
-                          resp = s.recv(64).decode()
-                          s.close()
-                          if "+OK" in resp:
-                              self.send_response(200)
-                              self.end_headers()
-                              self.wfile.write(b"ok")
-                              return
-                      except Exception as e:
-                          print(f"ERROR: Redis auth/connection failed: {e}", flush=True)
-                      self.send_response(503)
-                      self.end_headers()
-                      self.wfile.write(b"redis auth failed")
-              HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
-          envFrom:
-            - secretRef:
-                name: redis-auth
-          ports:
-            - containerPort: 8080
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: auth-service
-  namespace: prod
-spec:
-  selector:
-    app: auth-service
-  ports:
-    - port: 8080
-      targetPort: 8080
+              while true; do
+                if [ "$REDIS_PASSWORD" != "supersecretpassword" ]; then
+                  echo "ERROR: NOAUTH Authentication required - invalid REDIS_PASSWORD connecting to redis:6379" >&2
+                  exit 1
+                fi
+                echo "INFO: auth-service healthy, connected to redis"
+                sleep 5
+              done
+          resources:
+            limits:
+              memory: "64Mi"
+              cpu: "100m"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -127,40 +108,23 @@ spec:
     spec:
       containers:
         - name: checkout
-          image: python:3.11-slim
+          image: busybox:1.36
           command:
-            - python
+            - /bin/sh
             - -c
             - |
-              import time, urllib.request
-              from http.server import HTTPServer, BaseHTTPRequestHandler
-              class Handler(BaseHTTPRequestHandler):
-                  def do_GET(self):
-                      try:
-                          r = urllib.request.urlopen("http://auth-service:8080/", timeout=2)
-                          self.send_response(r.status)
-                          self.end_headers()
-                          self.wfile.write(b"checkout ok")
-                      except Exception as e:
-                          print(f"ERROR: upstream auth-service returned failure: {e}", flush=True)
-                          self.send_response(502)
-                          self.end_headers()
-                          self.wfile.write(b"502 Bad Gateway from auth-service")
-              HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
-          ports:
-            - containerPort: 8080
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: checkout-service
-  namespace: prod
-spec:
-  selector:
-    app: checkout-service
-  ports:
-    - port: 8080
-      targetPort: 8080
+              while true; do
+                if ! nc -z -w 2 redis 6379; then
+                  echo "ERROR: upstream auth/redis dependency unreachable (502 Bad Gateway)" >&2
+                else
+                  echo "INFO: checkout-service serving requests"
+                fi
+                sleep 5
+              done
+          resources:
+            limits:
+              memory: "64Mi"
+              cpu: "100m"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -179,7 +143,7 @@ spec:
     spec:
       containers:
         - name: worker
-          image: python:3.11-slim
+          image: python:3.11-alpine
           command:
             - python
             - -c
@@ -187,14 +151,15 @@ spec:
               import time
               buf = []
               while True:
-                  buf.append("x" * 10_000_000)
-                  if len(buf) > 12:
-                      buf.clear()
-                  time.sleep(2)
+                  buf.append("x" * 1024 * 1024 * 40)
+                  if len(buf) > 2:
+                      buf.pop(0)
+                  print("INFO: processed payment batch", flush=True)
+                  time.sleep(3)
           resources:
             limits:
-              memory: "512Mi"
-              cpu: "250m"
+              memory: "256Mi"
+              cpu: "200m"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -213,15 +178,20 @@ spec:
     spec:
       containers:
         - name: order
-          image: python:3.11-slim
+          image: busybox:1.36
           command:
-            - python
+            - /bin/sh
             - -c
             - |
-              import socket, time
-              while True:
-                  try:
-                      socket.gethostbyname("checkout-service.prod.svc.cluster.local")
-                  except Exception as e:
-                      print(f"ERROR: DNS lookup failed for checkout-service: {e}", flush=True)
-                  time.sleep(5)
+              while true; do
+                if ! nslookup redis.prod.svc.cluster.local >/dev/null 2>&1; then
+                  echo "ERROR: DNS lookup failed for redis.prod.svc.cluster.local: connection timed out" >&2
+                else
+                  echo "INFO: order-service resolved upstream services"
+                fi
+                sleep 5
+              done
+          resources:
+            limits:
+              memory: "64Mi"
+              cpu: "100m"
