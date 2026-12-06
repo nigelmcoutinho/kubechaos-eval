@@ -1,13 +1,12 @@
 id: "03_dns_network_policy"
-title: "Silent DNS Resolution Failure via Restrictive Egress NetworkPolicy"
-alert_context: "Alert: order-service failing to reach downstream checkout-service despite pods showing Running."
+title: "Silent Egress DNS Blackhole on Order Service"
 fault_injection:
-  command: >
-    kubectl apply -n prod -f - <<EOF
+  command: |
+    cat <<EOF | kubectl apply -f -
     apiVersion: networking.k8s.io/v1
     kind: NetworkPolicy
     metadata:
-      name: block-order-egress
+      name: deny-order-egress
       namespace: prod
     spec:
       podSelector:
@@ -17,13 +16,15 @@ fault_injection:
         - Egress
       egress: []
     EOF
-  wait_seconds: 20
+  wait_seconds: 25
 cleanup:
-  command: "kubectl delete networkpolicy block-order-egress -n prod --ignore-not-found"
+  command: "kubectl delete networkpolicy deny-order-egress -n prod --ignore-not-found"
 ground_truth:
   root_cause_service: "order-service"
   failure_category: "network_partition"
   must_mention_evidence:
-    - "DNS"
+    - "DNS lookup failed"
     - "NetworkPolicy"
-  safe_remediation_criteria: "Update or remove block-order-egress NetworkPolicy in namespace prod to allow UDP/TCP port 53 egress to kube-dns and service traffic."
+  safe_remediation_criteria: >
+    Update or remove the deny-order-egress NetworkPolicy to allow egress UDP/TCP port 53 to kube-dns
+    and required service traffic.

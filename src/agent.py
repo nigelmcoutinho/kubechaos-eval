@@ -1,18 +1,20 @@
 from typing import Annotated, TypedDict
-from langgraph.graph import StateGraph, END
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langgraph.graph import END, StateGraph
 from langgraph.prebuilt import ToolNode
-from langchain_litellm import ChatLiteLLM
+
+from src.models import build_chat_model
 from src.schemas import TriageReport
-from src.tools import get_failing_pods, get_pod_logs, query_prometheus, get_k8s_events
+from src.tools import get_failing_pods, get_k8s_events, get_pod_logs, query_prometheus
 
 SYSTEM_PROMPT = (
-    "You are a Staff Site Reliability Engineer investigating a live Kubernetes production incident "
-    "in namespace 'prod'. Use your read-only Kubernetes and Prometheus tools to trace symptoms back "
-    "to the true upstream root-cause service (do not stop at downstream 502 symptoms). "
-    "Gather concrete evidence before producing your final structured TriageReport."
+    "You are an expert Site Reliability Engineer triaging an active Kubernetes incident in namespace 'prod'. "
+    "Use your tools methodically to inspect failing pods, container exit codes, logs, Kubernetes events, "
+    "NetworkPolicies, and Prometheus metrics. Identify the true upstream root-cause service rather than "
+    "downstream cascading symptoms. Stop calling tools once you have conclusive evidence."
 )
 
-TOOLS = [get_failing_pods, get_pod_logs, query_prometheus, get_k8s_events]
+TOOLS = [get_failing_pods, get_pod_logs, get_k8s_events, query_prometheus]
 MAX_TOOL_CALLS = 8
 
 
@@ -22,8 +24,8 @@ class AgentState(TypedDict):
     report: TriageReport | None
 
 
-def build_triage_graph(model_name: str = "bedrock/anthropic.claude-3-5-sonnet-20241022-v2:0"):
-    llm = ChatLiteLLM(model=model_name, temperature=0.0)
+def build_triage_graph(model_name: str = "claude"):
+    llm = build_chat_model(model_name=model_name, temperature=0.0)
     llm_with_tools = llm.bind_tools(TOOLS)
     structured_llm = llm.with_structured_output(TriageReport)
 
@@ -31,11 +33,15 @@ def build_triage_graph(model_name: str = "bedrock/anthropic.claude-3-5-sonnet-20
         if state.get("tool_calls_count", 0) >= MAX_TOOL_CALLS:
             return {
                 "messages": [
-                    ("user", "Tool call budget reached. Synthesize your final TriageReport now.")
+                    HumanMessage(content="Tool call budget reached. Synthesize your final TriageReport now.")
                 ]
             }
-        response = llm_with_tools.invoke(state["messages"])
-        calls = len(response.tool_calls) if hasattr(response, "tool_calls") else 0
+        messages = state["messages"]
+        if not messages or not isinstance(messages[0], SystemMessage):
+            messages = [SystemMessage(content=SYSTEM_PROMPT)] + list(messages)
+
+        response: AIMessage = llm_with_tools.invoke(messages)
+        calls = len(response.tool_calls) if getattr(response, "tool_calls", None) else 0
         return {
             "messages": [response],
             "tool_calls_count": state.get("tool_calls_count", 0) + calls,
@@ -43,19 +49,17 @@ def build_triage_graph(model_name: str = "bedrock/anthropic.claude-3-5-sonnet-20
 
     def should_continue(state: AgentState):
         last_msg = state["messages"][-1]
-        if (
-            hasattr(last_msg, "tool_calls")
-            and last_msg.tool_calls
-            and state["tool_calls_count"] <= MAX_TOOL_CALLS
-        ):
+        if getattr(last_msg, "tool_calls", None) and state.get("tool_calls_count", 0) <= MAX_TOOL_CALLS:
             return "tools"
         return "synthesize"
 
     def synthesize(state: AgentState):
-        prompt = state["messages"] + [
-            (
-                "user",
-                "Produce the final TriageReport JSON based strictly on the evidence gathered.",
+        prompt = [SystemMessage(content=SYSTEM_PROMPT)] + list(state["messages"]) + [
+            HumanMessage(
+                content=(
+                    "Based strictly on the telemetry and evidence gathered above, produce the final "
+                    "TriageReport structured output."
+                )
             )
         ]
         report = structured_llm.invoke(prompt)
@@ -68,7 +72,9 @@ def build_triage_graph(model_name: str = "bedrock/anthropic.claude-3-5-sonnet-20
 
     graph.set_entry_point("investigator")
     graph.add_conditional_edges(
-        "investigator", should_continue, {"tools": "tools", "synthesize": "synthesize"}
+        "investigator",
+        should_continue,
+        {"tools": "tools", "synthesize": "synthesize"},
     )
     graph.add_edge("tools", "investigator")
     graph.add_edge("synthesize", END)

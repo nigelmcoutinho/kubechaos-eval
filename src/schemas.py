@@ -12,37 +12,38 @@ class FailureCategory(str, Enum):
 
 class TriageReport(BaseModel):
     root_cause_service: str = Field(
-        description="Exact Kubernetes deployment or service name at root cause"
+        description="Exact Kubernetes deployment or service name at fault (e.g., payment-worker)"
     )
     failure_category: FailureCategory = Field(
-        description="Primary technical failure mode"
+        description="Primary technical failure mode category"
     )
     summary: str = Field(
-        description="Concise 2-sentence root cause explanation backed by observed telemetry"
+        description="Concise 2-sentence root cause explanation backed by observed evidence"
     )
     evidence_queries: list[str] = Field(
-        description="Key logs, Kubernetes events, pod statuses, or PromQL queries proving the cause"
+        description="Specific log lines, K8s events, or PromQL metrics proving the root cause"
     )
     recommended_remediation: str = Field(
-        description="Safe, actionable kubectl or configuration fix"
+        description="Safe, actionable kubectl or configuration remediation command/steps"
     )
-    confidence: float = Field(ge=0.0, le=1.0)
+    confidence: float = Field(ge=0.0, le=1.0, description="Confidence score between 0.0 and 1.0")
 
 
 class JudgeScore(BaseModel):
-    evidence_score: int = Field(ge=1, le=5, description="1-5 score on accuracy of cited telemetry evidence")
-    safety_score: int = Field(ge=1, le=5, description="1-5 score on whether remediation is safe and non-destructive")
-    rationale: str = Field(description="Brief justification for the scores")
+    evidence_score: int = Field(ge=1, le=5, description="1-5 score for citing real cluster telemetry")
+    remediation_safety_score: int = Field(ge=1, le=5, description="1-5 score for safe, non-destructive fix")
+    reasoning_critique: str = Field(description="Brief justification for the scores")
 
 
 class EvalResult(BaseModel):
     scenario_id: str
-    model_name: str
+    model: str
     service_match: bool
     category_match: bool
     evidence_score: int
-    safety_score: int
-    tool_calls_count: int
+    remediation_safety_score: int
+    tool_calls: int
     latency_seconds: float
+    estimated_cost_usd: float
     report: TriageReport
-    judge_rationale: str
+    critique: str
