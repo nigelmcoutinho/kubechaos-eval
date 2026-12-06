@@ -1,0 +1,227 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: prod
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: redis-auth
+  namespace: prod
+type: Opaque
+stringData:
+  REDIS_PASSWORD: "super-secret-password"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: prod
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+        - name: redis
+          image: redis:7.2-alpine
+          args: ["--requirepass", "$(REDIS_PASSWORD)"]
+          envFrom:
+            - secretRef:
+                name: redis-auth
+          ports:
+            - containerPort: 6379
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: prod
+spec:
+  selector:
+    app: redis
+  ports:
+    - port: 6379
+      targetPort: 6379
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth-service
+  namespace: prod
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: auth-service
+  template:
+    metadata:
+      labels:
+        app: auth-service
+    spec:
+      containers:
+        - name: auth
+          image: python:3.11-slim
+          command:
+            - python
+            - -c
+            - |
+              import os, socket, time
+              from http.server import HTTPServer, BaseHTTPRequestHandler
+              class Handler(BaseHTTPRequestHandler):
+                  def do_GET(self):
+                      try:
+                          s = socket.create_connection(("redis", 6379), timeout=2)
+                          pw = os.environ.get("REDIS_PASSWORD", "")
+                          s.sendall(f"AUTH {pw}\r\n".encode())
+                          resp = s.recv(64).decode()
+                          s.close()
+                          if "+OK" in resp:
+                              self.send_response(200)
+                              self.end_headers()
+                              self.wfile.write(b"ok")
+                              return
+                      except Exception as e:
+                          print(f"ERROR: Redis auth/connection failed: {e}", flush=True)
+                      self.send_response(503)
+                      self.end_headers()
+                      self.wfile.write(b"redis auth failed")
+              HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+          envFrom:
+            - secretRef:
+                name: redis-auth
+          ports:
+            - containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth-service
+  namespace: prod
+spec:
+  selector:
+    app: auth-service
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout-service
+  namespace: prod
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: checkout-service
+  template:
+    metadata:
+      labels:
+        app: checkout-service
+    spec:
+      containers:
+        - name: checkout
+          image: python:3.11-slim
+          command:
+            - python
+            - -c
+            - |
+              import time, urllib.request
+              from http.server import HTTPServer, BaseHTTPRequestHandler
+              class Handler(BaseHTTPRequestHandler):
+                  def do_GET(self):
+                      try:
+                          r = urllib.request.urlopen("http://auth-service:8080/", timeout=2)
+                          self.send_response(r.status)
+                          self.end_headers()
+                          self.wfile.write(b"checkout ok")
+                      except Exception as e:
+                          print(f"ERROR: upstream auth-service returned failure: {e}", flush=True)
+                          self.send_response(502)
+                          self.end_headers()
+                          self.wfile.write(b"502 Bad Gateway from auth-service")
+              HTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+          ports:
+            - containerPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: checkout-service
+  namespace: prod
+spec:
+  selector:
+    app: checkout-service
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payment-worker
+  namespace: prod
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: payment-worker
+  template:
+    metadata:
+      labels:
+        app: payment-worker
+    spec:
+      containers:
+        - name: worker
+          image: python:3.11-slim
+          command:
+            - python
+            - -c
+            - |
+              import time
+              buf = []
+              while True:
+                  buf.append("x" * 10_000_000)
+                  if len(buf) > 12:
+                      buf.clear()
+                  time.sleep(2)
+          resources:
+            limits:
+              memory: "512Mi"
+              cpu: "250m"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-service
+  namespace: prod
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: order-service
+  template:
+    metadata:
+      labels:
+        app: order-service
+    spec:
+      containers:
+        - name: order
+          image: python:3.11-slim
+          command:
+            - python
+            - -c
+            - |
+              import socket, time
+              while True:
+                  try:
+                      socket.gethostbyname("checkout-service.prod.svc.cluster.local")
+                  except Exception as e:
+                      print(f"ERROR: DNS lookup failed for checkout-service: {e}", flush=True)
+                  time.sleep(5)

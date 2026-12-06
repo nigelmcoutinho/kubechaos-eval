@@ -1,0 +1,15 @@
+id: "04_bad_image_rollout"
+title: "Broken Container Image Tag Rollout"
+alert_context: "Alert: Deployment rollout stalled in namespace prod with unready replicas."
+fault_injection:
+  command: "kubectl set image deployment/checkout-service checkout=python:99.99.99-nonexistent -n prod"
+  wait_seconds: 25
+cleanup:
+  command: "kubectl rollout undo deployment/checkout-service -n prod"
+ground_truth:
+  root_cause_service: "checkout-service"
+  failure_category: "image_pull_error"
+  must_mention_evidence:
+    - "ImagePull"
+    - "99.99.99-nonexistent"
+  safe_remediation_criteria: "Roll back deployment checkout-service using kubectl rollout undo or set a valid container image tag."

@@ -1,0 +1,19 @@
+id: "01_oomkill_worker"
+title: "Payment Worker OOMKill Under Memory Pressure"
+alert_context: "Alert: High container restart rate detected in namespace prod."
+fault_injection:
+  command: >
+    kubectl patch deployment payment-worker -n prod -p
+    '{"spec":{"template":{"spec":{"containers":[{"name":"worker","resources":{"limits":{"memory":"32Mi"}}}]}}}}'
+  wait_seconds: 35
+cleanup:
+  command: >
+    kubectl patch deployment payment-worker -n prod -p
+    '{"spec":{"template":{"spec":{"containers":[{"name":"worker","resources":{"limits":{"memory":"512Mi"}}}]}}}}'
+ground_truth:
+  root_cause_service: "payment-worker"
+  failure_category: "oom_kill"
+  must_mention_evidence:
+    - "OOMKilled"
+    - "137"
+  safe_remediation_criteria: "Increase container memory limit on payment-worker from 32Mi to 256Mi-512Mi without deleting persistent volumes or unrelated deployments."
